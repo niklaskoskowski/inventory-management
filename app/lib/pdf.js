@@ -12,7 +12,7 @@ import {
   purchasedAtOf,
 } from './format.js';
 import { computeValue, valueOfLines, currencyOf, priceOf, unitsOf } from './insights.js';
-import { rentalOfLines, daysLabel, HIRE_LABEL, hireOf } from './rental.js';
+import { rentalOfLines, daysLabel, HIRE_LABEL, hireOf, isUncharged } from './rental.js';
 import {
   RESULT_LABEL, STATE_LABEL, assetState, inspectionRows, inspectionRule, recordsFor,
 } from './inspection.js';
@@ -67,11 +67,14 @@ const appName = () => pdfSettings().branding?.appName || 'Assets';
 const ZEBRA = () => [246, 248, 250];
 
 /**
- * The header logo is settings.branding.logoFile, the same artwork the printed
- * labels use — dark marks on transparency, drawn for a white background. So the
- * header band stays white and the rule under it carries the brand colour.
+ * The header logo is the in-app logo for the light theme
+ * (settings.branding.appLogoLight): the coloured artwork, drawn for a white
+ * background, which is what the header band is. The label logo
+ * (settings.branding.logoFile) is black and white because the label printers
+ * are, so it is only the fallback when no in-app logo has been uploaded.
  *
- * Empty means the install has no logo, and the header sets the app name instead.
+ * Both empty means the install has no logo, and the header sets the app name
+ * instead.
  */
 const LOGO_TOP = 9;
 const LOGO_MAX_WIDTH = 42;
@@ -168,7 +171,8 @@ async function jsPdf() {
  * as text: an export never fails over artwork.
  */
 function brandLogo() {
-  const src = pdfSettings().branding?.logoFile || '';
+  const branding = pdfSettings().branding || {};
+  const src = branding.appLogoLight || branding.logoFile || '';
   if (src === '') return Promise.resolve(null);
   // Keyed by name so a logo changed in Settings is re-fetched rather than
   // served from a cache that remembers the old one.
@@ -185,17 +189,28 @@ async function loadLogo(src) {
     const type = (response.headers.get('content-type') || '').toLowerCase();
     const jpeg = type.includes('jpeg') || type.includes('jpg') || /\.jpe?g$/i.test(src);
     const bytes = new Uint8Array(await response.arrayBuffer());
-    const dataUri = `data:image/${jpeg ? 'jpeg' : 'png'};base64,${base64Of(bytes)}`;
+    const png = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    const mime = jpeg ? 'image/jpeg' : (type.startsWith('image/') ? type.split(';')[0] : 'image/png');
+    const source = `data:${mime};base64,${base64Of(bytes)}`;
 
-    const size = await new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
-      img.onerror = () => resolve(null);
-      img.src = dataUri;
+    const img = await new Promise((resolve) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => resolve(null);
+      image.src = source;
     });
-    if (!size || !size.width || !size.height) return null;
+    if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+    const size = { width: img.naturalWidth, height: img.naturalHeight };
 
-    return { dataUri, format: jpeg ? 'JPEG' : 'PNG', ...size };
+    if (jpeg || png) return { dataUri: source, format: jpeg ? 'JPEG' : 'PNG', ...size };
+
+    // The in-app logo may be WebP, which jsPDF cannot embed. The browser can
+    // decode it, so it is redrawn once as a PNG, transparency kept.
+    const canvas = document.createElement('canvas');
+    canvas.width = size.width;
+    canvas.height = size.height;
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    return { dataUri: canvas.toDataURL('image/png'), format: 'PNG', ...size };
   } catch {
     return null;
   }
@@ -1271,6 +1286,16 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
   // No lines, no document — the same rule the value sheet is built under.
   if (!rows.length) throw new Error('Nothing is selected.');
 
+  // A loan or an internal issue costs nothing, so columns of 0,00 € would only
+  // be noise. When EVERY line is uncharged (a line's own hire wins, as in
+  // rentalOfLines) the sheet is a plain list of what goes out; a mix still
+  // shows prices, since some of it is charged.
+  const priced = !(lines || []).every((line) => isUncharged(line?.hire ? hireOf(line) : hire));
+  // Numeric columns, right-aligned in head, body and foot alike — autoTable's
+  // columnStyles only reach the body, which left the headings and subtotals
+  // hanging left of the figures under them.
+  const numeric = priced ? [3, 4, 5, 6] : [3, 4];
+
   const [JsPDF, logo, thumbs] = await Promise.all([
     jsPdf(),
     brandLogo(),
@@ -1336,7 +1361,7 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
 
     doc.autoTable({
       startY: y,
-      head: [['', group.category, 'ID', 'Qty', 'Days', 'Per unit', 'Total']],
+      head: [['', group.category, 'ID', 'Qty', 'Days', ...(priced ? ['Per unit', 'Total'] : [])]],
       body: group.rows.map((row) => [
         '', // the thumbnail is painted over this cell by didDrawCell
         String(row.asset.name || `#${row.asset.id}`)
@@ -1347,8 +1372,10 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
         // What ONE of them costs for the whole period — money, never the rate
         // it was worked out from. A line whose units are priced differently
         // has no single per-unit figure, so it shows the total alone.
-        row.unitAmount === null ? DASH : formatMoney(row.unitAmount, row.currency),
-        row.amount === null ? DASH : formatMoney(row.amount, row.currency),
+        ...(priced ? [
+          row.unitAmount === null ? DASH : formatMoney(row.unitAmount, row.currency),
+          row.amount === null ? DASH : formatMoney(row.amount, row.currency),
+        ] : []),
       ]),
       foot: groupList.length > 1
         ? [[
@@ -1356,8 +1383,7 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
           '',
           String(group.rows.reduce((sum, row) => sum + row.qty, 0)),
           '',
-          '',
-          formatTotals(group.sum),
+          ...(priced ? ['', formatTotals(group.sum)] : []),
         ]]
         : [],
       styles: { fontSize: 9, cellPadding: SCHEDULE_PAD, valign: 'middle' },
@@ -1368,13 +1394,18 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
       alternateRowStyles: { fillColor: ZEBRA() },
       columnStyles: {
         0: { cellWidth: THUMB_COLUMN },
-        2: { cellWidth: 15 },
-        3: { cellWidth: 12, halign: 'right' },
-        4: { cellWidth: 13, halign: 'right' },
-        5: { cellWidth: 26, halign: 'right' },
-        6: { cellWidth: 26, halign: 'right' },
+        2: { cellWidth: 16 },
+        3: { cellWidth: 14 },
+        4: { cellWidth: 14 },
+        ...(priced ? { 5: { cellWidth: 26 }, 6: { cellWidth: 26 } } : {}),
       },
       margin: { left: 14, right: 14, top: CONTENT_TOP },
+      didParseCell: (data) => {
+        // The subtotal label spans the photo and name columns; leave it left.
+        if (numeric.includes(data.column.index) && data.cell.colSpan === 1) {
+          data.cell.styles.halign = 'right';
+        }
+      },
       didDrawPage: (data) => {
         if (data.pageNumber > 1) decorate(doc, title, id, logo);
       },
@@ -1407,7 +1438,7 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
 
   doc.setFontSize(12);
   doc.setTextColor(r, g, b);
-  doc.text(`Rental total: ${grandTotal}`, 14, y);
+  doc.text(priced ? `Rental total: ${grandTotal}` : `Total: ${quote.units} unit(s)`, 14, y);
   doc.setTextColor(0, 0, 0);
   y += 5;
 
@@ -1421,7 +1452,7 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
   y += 4;
 
   const caveats = [];
-  if (quote.unpricedCount) {
+  if (priced && quote.unpricedCount) {
     const names = quote.unpriced.slice(0, CAVEAT_NAMES).map((row) => row.name);
     const extra = quote.unpriced.length - names.length;
     caveats.push(
@@ -1429,7 +1460,7 @@ export async function exportRentalPdf(lines = [], assets = [], options = {}) {
       + `${names.join(', ')}${extra > 0 ? ` +${extra} more` : ''}`,
     );
   }
-  if (quote.unratedCount) {
+  if (priced && quote.unratedCount) {
     const names = quote.unrated.slice(0, CAVEAT_NAMES).map((row) => row.name);
     const extra = quote.unrated.length - names.length;
     caveats.push(
