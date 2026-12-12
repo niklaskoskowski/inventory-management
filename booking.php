@@ -344,7 +344,7 @@ $pdf = [
 ];
 
 /**
- * The three branding fields the document builder reads, and nothing else.
+ * The branding fields the document builder reads, and nothing else.
  *
  * It takes them from whoever is hosting it — the store in the admin, this
  * array here — which is why app/lib/pdf.js imports no store at all.
@@ -353,6 +353,8 @@ $pdfBranding = [
     'appName'    => (string)trax_setting('branding.appName', 'Assets'),
     'brandColor' => $view['brandColor'],
     'logoFile'   => (string)trax_setting('branding.logoFile', ''),
+    // The coloured in-app logo heads the PDF; logoFile is only its fallback.
+    'appLogoLight' => (string)trax_setting('branding.appLogoLight', ''),
 ];
 ?>
 <!DOCTYPE html>
